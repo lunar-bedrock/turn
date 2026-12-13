@@ -12,10 +12,10 @@ import (
 	"strconv"
 
 	"github.com/pion/randutil"
-	"github.com/pion/stun/v4"
-	"github.com/pion/turn/v5/internal/allocation"
-	"github.com/pion/turn/v5/internal/ipnet"
-	"github.com/pion/turn/v5/internal/proto"
+	"github.com/pion/stun/v5"
+	"github.com/pion/turn/v6/internal/allocation"
+	"github.com/pion/turn/v6/internal/ipnet"
+	"github.com/pion/turn/v6/internal/proto"
 )
 
 const runesAlpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -512,6 +512,9 @@ func handleChannelBindRequest(req Request, stunMsg *stun.Message) error { // nol
 	var channel proto.ChannelNumber
 	if err = channel.GetFrom(stunMsg); err != nil {
 		return buildAndSendErr(req.Conn, req.SrcAddr, err, badRequestMsg...)
+	}
+	if !req.ChannelNumberRange.Contains(channel) {
+		return buildAndSendErr(req.Conn, req.SrcAddr, proto.ErrInvalidChannelNumber, badRequestMsg...)
 	}
 
 	peerAddr := proto.PeerAddress{}

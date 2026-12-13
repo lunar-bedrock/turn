@@ -12,15 +12,16 @@ import (
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
-	"github.com/pion/turn/v5/internal/proto"
+	"github.com/pion/turn/v6/internal/proto"
 )
 
 // AllocationConfig is a set of configuration params use by NewUDPConn and NewTCPAllocation.
 type AllocationConfig struct {
 	Client                    Client
 	RelayedAddr               net.Addr
+	MappedAddr                net.Addr
 	ServerAddr                net.Addr
 	Integrity                 stun.MessageIntegrity
 	Nonce                     stun.Nonce
@@ -32,11 +33,13 @@ type AllocationConfig struct {
 	PermissionRefreshInterval time.Duration
 	BindingRefreshInterval    time.Duration
 	BindingCheckInterval      time.Duration
+	ChannelNumberRange        proto.ChannelNumberRange
 }
 
 type allocation struct {
 	client            Client                // Read-only
 	relayedAddr       net.Addr              // Read-only
+	mappedAddr        net.Addr              // Read-only
 	serverAddr        net.Addr              // Read-only
 	permMap           *permissionMap        // Thread-safe
 	integrity         stun.MessageIntegrity // Read-only
@@ -50,6 +53,12 @@ type allocation struct {
 	readTimer         *time.Timer           // Thread-safe
 	mutex             sync.RWMutex          // Thread-safe
 	log               logging.LeveledLogger // Read-only
+}
+
+// MappedAddr returns the client's address as the server saw it when it made the allocation, from
+// the XOR-MAPPED-ADDRESS of the Allocate response, or nil if the response didn't carry one.
+func (a *allocation) MappedAddr() net.Addr {
+	return a.mappedAddr
 }
 
 func (a *allocation) setNonceFromMsg(msg *stun.Message) {
@@ -121,7 +130,7 @@ func (a *allocation) refreshAllocation(lifetime time.Duration, dontWait bool) er
 }
 
 func (a *allocation) refreshPermissions() error {
-	addrs := a.permMap.permittedAddrs()
+	addrs := a.permMap.addrs()
 	if len(addrs) == 0 {
 		a.log.Debug("No permission to refresh")
 

@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/turn/v5/internal/allocation"
-	"github.com/pion/turn/v5/internal/proto"
-	"github.com/pion/turn/v5/internal/server"
+	"github.com/pion/turn/v6/internal/allocation"
+	"github.com/pion/turn/v6/internal/proto"
+	"github.com/pion/turn/v6/internal/server"
 )
 
 const (
@@ -39,10 +39,18 @@ type Server struct {
 	listenerConfigs    []ListenerConfig
 	allocationManagers []*allocation.Manager
 	inboundMTU         int
+	channelNumberRange proto.ChannelNumberRange
 }
 
 // NewServer creates the Pion TURN server.
 func NewServer(config ServerConfig) (*Server, error) { //nolint:gocognit,cyclop
+	if config.ChannelNumberRange.Min == 0 {
+		config.ChannelNumberRange.Min = 0x4000
+	}
+	if config.ChannelNumberRange.Max == 0 {
+		config.ChannelNumberRange.Max = 0x7FFF
+	}
+
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
@@ -76,6 +84,7 @@ func NewServer(config ServerConfig) (*Server, error) { //nolint:gocognit,cyclop
 		nonceHash:           nonceHash,
 		inboundMTU:          mtu,
 		eventHandler:        config.EventHandler,
+		channelNumberRange:  config.ChannelNumberRange.toProto(),
 	}
 
 	if server.channelBindTimeout == 0 {
@@ -280,6 +289,7 @@ func (s *Server) readLoop(conn net.PacketConn, allocationManager *allocation.Man
 			AllocationLifetime:  s.allocationLifetime,
 			StrictAddressFamily: s.strictAddressFamily,
 			NonceHash:           s.nonceHash,
+			ChannelNumberRange:  s.channelNumberRange,
 		}); err != nil {
 			if s.eventHandler.OnAllocationError != nil {
 				s.eventHandler.OnAllocationError(addr, conn.LocalAddr(), allocation.UDP.String(), err.Error())

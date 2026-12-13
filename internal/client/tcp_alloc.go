@@ -12,9 +12,9 @@ import (
 	"net"
 	"time"
 
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
-	"github.com/pion/turn/v5/internal/proto"
+	"github.com/pion/turn/v6/internal/proto"
 )
 
 var (
@@ -43,6 +43,7 @@ func NewTCPAllocation(config *AllocationConfig) *TCPAllocation {
 		allocation: allocation{
 			client:      config.Client,
 			relayedAddr: config.RelayedAddr,
+			mappedAddr:  config.MappedAddr,
 			serverAddr:  config.ServerAddr,
 			username:    config.Username,
 			realm:       config.Realm,
@@ -401,22 +402,4 @@ func (a *TCPAllocation) HandleConnectionAttempt(from *net.TCPAddr, cid proto.Con
 		from: from,
 		cid:  cid,
 	}
-}
-
-// createPermission waits for the permission, which Connect needs.
-func (a *allocation) createPermission(perm *permission, addr net.Addr) error {
-	perm.mutex.Lock()
-	defer perm.mutex.Unlock()
-
-	if perm.state() == permStateIdle {
-		// Punch a hole! (this would block a bit..)
-		if err := a.CreatePermissions(addr); err != nil {
-			a.permMap.delete(addr)
-
-			return err
-		}
-		perm.setState(permStatePermitted)
-	}
-
-	return nil
 }

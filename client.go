@@ -14,21 +14,17 @@ import (
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/stdnet"
-	"github.com/pion/turn/v5/internal/client"
-	"github.com/pion/turn/v5/internal/proto"
+	"github.com/pion/turn/v6/internal/client"
+	"github.com/pion/turn/v6/internal/proto"
 )
 
 const (
 	defaultRTO        = 200 * time.Millisecond
 	maxRtxCount       = 7              // Total 7 requests (Rc)
 	maxDataBufferSize = math.MaxUint16 // Message size limit for Chromium
-
-	// maxAlternateRedirects bounds the 300 (Try Alternate) redirects one Allocate
-	// follows, matching net/http's redirect limit.
-	maxAlternateRedirects = 10
 )
 
 //              interval [msec]
@@ -62,10 +58,10 @@ type ClientConfig struct {
 	// local address, falling back to IPv4 if inference fails. See RFC 6156.
 	RequestedAddressFamily RequestedAddressFamily
 
-	// TryAlternateHandler is called before Allocate follows a 300 (Try Alternate)
-	// redirect, which it does over plain UDP only. If nil, redirects are followed
-	// with the current credentials.
-	TryAlternateHandler TryAlternateHandler
+	// ChannelNumberRange defines the channel number values allowed by
+	// the client when decoding ChannelData received from the server
+	// and allocating new channels. Defaults to 0x4000-0x7FFF if unset.
+	ChannelNumberRange ChannelNumberRange
 
 	evenPort               bool   // If EVEN-PORT Attribute should be sent in Allocation
 	reservationToken       []byte // If Server responds with RESERVATION-TOKEN or if Client wishes to send one
@@ -78,10 +74,10 @@ type Client struct {
 	conn           net.PacketConn // Read-only
 	net            transport.Net  // Read-only
 	stunServerAddr net.Addr       // Read-only
-	turnServerAddr net.Addr       // Protected by mutex ***
+	turnServerAddr net.Addr       // Read-only
 
-	username      stun.Username          // Protected by mutex ***
-	password      string                 // Protected by mutex ***
+	username      stun.Username          // Read-only
+	password      string                 // Read-only
 	realm         stun.Realm             // Read-only
 	integrity     stun.MessageIntegrity  // Read-only
 	software      stun.Software          // Read-only
@@ -107,49 +103,7 @@ type Client struct {
 	permissionRefreshInterval time.Duration
 	bindingRefreshInterval    time.Duration
 	bindingCheckInterval      time.Duration
-
-	tryAlternateHandler TryAlternateHandler // Read-only
-}
-
-// TryAlternateHandler is called with the context of the Allocate call before it follows
-// redirect. It returns the credentials for redirect.Alternate, or an error that Allocate
-// returns instead; returning redirect itself declines the redirect.
-type TryAlternateHandler func(ctx context.Context, redirect *TryAlternateError) (username, password string, err error)
-
-// TryAlternateError is a 300 (Try Alternate) Allocate error response (RFC 8489 Section 10).
-// Allocate returns it, possibly wrapped, for redirects it does not follow, which include
-// every redirect over TCP, TLS and DTLS: the caller has to connect to Alternate itself.
-// It unwraps to the *stun.TurnError.
-type TryAlternateError struct {
-	Server    net.Addr // Server that sent the redirect.
-	Alternate net.Addr // ALTERNATE-SERVER in Server's address family, nil if none is valid; a *net.TCPAddr over TCP.
-	Domain    string   // ALTERNATE-DOMAIN to verify Alternate's certificate with; if empty, the original domain applies.
-
-	turnErr *stun.TurnError
-}
-
-func (e *TryAlternateError) Error() string {
-	if e.Alternate == nil {
-		return fmt.Sprintf("turn: %v answered 300 (Try Alternate) without a valid ALTERNATE-SERVER", e.Server)
-	}
-
-	return fmt.Sprintf("turn: %v answered 300 (Try Alternate) with alternate server %v", e.Server, e.Alternate)
-}
-
-// Unwrap returns the *stun.TurnError of the response.
-func (e *TryAlternateError) Unwrap() error {
-	if e.turnErr == nil {
-		return nil
-	}
-
-	return e.turnErr
-}
-
-// allocationTarget is the server and credentials an Allocate request is sent with.
-type allocationTarget struct {
-	server   net.Addr
-	username stun.Username
-	password string
+	channelNumberRange        proto.ChannelNumberRange
 }
 
 // inferAddressFamilyFromConn attempts to determine the address
@@ -285,6 +239,17 @@ func NewClient(config *ClientConfig) (*Client, error) { //nolint:gocyclo,cyclop
 		log.Debugf("Resolved TURN server %s to %s", config.TURNServerAddr, turnServ)
 	}
 
+	if config.ChannelNumberRange.Min == 0 {
+		config.ChannelNumberRange.Min = 0x4000
+	}
+	if config.ChannelNumberRange.Max == 0 {
+		config.ChannelNumberRange.Max = 0x7FFF
+	}
+
+	if err = config.ChannelNumberRange.validate(); err != nil {
+		return nil, err
+	}
+
 	client := &Client{
 		conn:                      config.Conn,
 		stunServerAddr:            stunServ,
@@ -303,18 +268,14 @@ func NewClient(config *ClientConfig) (*Client, error) { //nolint:gocyclo,cyclop
 		permissionRefreshInterval: config.PermissionRefreshInterval,
 		bindingRefreshInterval:    config.bindingRefreshInterval,
 		bindingCheckInterval:      config.bindingCheckInterval,
-		tryAlternateHandler:       config.TryAlternateHandler,
+		channelNumberRange:        config.ChannelNumberRange.toProto(),
 	}
 
 	return client, nil
 }
 
-// TURNServerAddr return the TURN server address, which is the alternate server
-// once Allocate has followed a 300 (Try Alternate) redirect.
+// TURNServerAddr return the TURN server address.
 func (c *Client) TURNServerAddr() net.Addr {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-
 	return c.turnServerAddr
 }
 
@@ -325,9 +286,6 @@ func (c *Client) STUNServerAddr() net.Addr {
 
 // Username returns username.
 func (c *Client) Username() stun.Username {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-
 	return c.username
 }
 
@@ -419,8 +377,9 @@ func (c *Client) SendBindingRequest() (net.Addr, error) {
 	return c.SendBindingRequestTo(c.stunServerAddr)
 }
 
-func (c *Client) sendAllocateRequest(ctx context.Context, protocol proto.Protocol, target allocationTarget) ( //nolint:cyclop
+func (c *Client) sendAllocateRequest(protocol proto.Protocol, ctx context.Context) ( //nolint:cyclop
 	relayed proto.RelayedAddress,
+	mappedAddr net.Addr,
 	lifetime proto.Lifetime,
 	nonce stun.Nonce,
 	reservationToken proto.ReservationToken,
@@ -444,41 +403,33 @@ func (c *Client) sendAllocateRequest(ctx context.Context, protocol proto.Protoco
 
 	msg, err := stun.Build(allocationSetters...)
 	if err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 
-	trRes, err := c.PerformTransactionWithContext(msg, target.server, false, ctx)
+	trRes, err := c.PerformTransactionWithContext(msg, c.turnServerAddr, false, ctx)
 	if err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 
 	res := trRes.Msg
 
-	// Only a 401 or 438 challenge is answered with credentials. Other errors end the
-	// attempt, including a 300 (Try Alternate) that carries NONCE and REALM.
-	var code stun.ErrorCodeAttribute
-	if res.Type.Class == stun.ClassErrorResponse && code.GetFrom(res) == nil &&
-		code.Code != stun.CodeUnauthorized && code.Code != stun.CodeStaleNonce {
-		return relayed, lifetime, nonce, reservationToken, c.allocateError(res, code, target.server)
-	}
-
 	// Anonymous allocate failed, trying to authenticate.
 	if err = nonce.GetFrom(res); err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 	if err = c.realm.GetFrom(res); err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 	c.realm = append([]byte(nil), c.realm...)
 	c.integrity = stun.NewLongTermIntegrity(
-		target.username.String(), c.realm.String(), target.password,
+		c.username.String(), c.realm.String(), c.password,
 	)
 	// Trying to authorize.
 	allocationSetters = []stun.Setter{
 		stun.TransactionID,
 		stun.NewType(stun.MethodAllocate, stun.ClassRequest),
 		proto.RequestedTransport{Protocol: protocol},
-		&target.username,
+		&c.username,
 		&c.realm,
 		&nonce,
 	}
@@ -500,164 +451,63 @@ func (c *Client) sendAllocateRequest(ctx context.Context, protocol proto.Protoco
 
 	msg, err = stun.Build(allocationSetters...)
 	if err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 
-	trRes, err = c.PerformTransactionWithContext(msg, target.server, false, ctx)
+	trRes, err = c.PerformTransactionWithContext(msg, c.turnServerAddr, false, ctx)
 	if err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 	res = trRes.Msg
 
 	if res.Type.Class == stun.ClassErrorResponse {
+		var code stun.ErrorCodeAttribute
 		if err = code.GetFrom(res); err == nil {
-			return relayed, lifetime, nonce, reservationToken, c.allocateError(res, code, target.server)
+			turnError := &stun.TurnError{
+				StunMessageType: res.Type,
+				ErrorCodeAttr:   code,
+			}
+
+			return relayed, mappedAddr, lifetime, nonce, reservationToken, turnError
 		}
 
-		return relayed, lifetime, nonce, reservationToken, fmt.Errorf("%s", res.Type) //nolint:err113
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, fmt.Errorf("%s", res.Type) //nolint:err113
 	}
 
 	// Getting relayed addresses from response.
 	if err := relayed.GetFrom(res); err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
+	}
+
+	// Getting the mapped address from response. A response without one still makes a valid
+	// allocation.
+	var mapped stun.XORMappedAddress
+	switch err := mapped.GetFrom(res); {
+	case err == nil:
+		mappedAddr = &net.UDPAddr{IP: mapped.IP, Port: mapped.Port}
+	case !errors.Is(err, stun.ErrAttributeNotFound):
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 
 	// Getting lifetime from response
 	if err := lifetime.GetFrom(res); err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
+		return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 	}
 
 	// Getting reservation-token from response
 	if c.evenPort {
 		if err := reservationToken.GetFrom(res); err != nil {
-			return relayed, lifetime, nonce, reservationToken, err
+			return relayed, mappedAddr, lifetime, nonce, reservationToken, err
 		}
 	}
 
-	return relayed, lifetime, nonce, reservationToken, nil
-}
-
-// allocateError returns the error for an Allocate error response; a 300 (Try Alternate)
-// becomes a *TryAlternateError.
-func (c *Client) allocateError(res *stun.Message, code stun.ErrorCodeAttribute, server net.Addr) error {
-	turnErr := &stun.TurnError{StunMessageType: res.Type, ErrorCodeAttr: code}
-	if code.Code != stun.CodeTryAlternate {
-		return turnErr
-	}
-
-	if peer := c.connectedServer(); peer != nil {
-		server = peer
-	}
-	redirect := &TryAlternateError{Server: server, Alternate: c.alternateServer(res, server), turnErr: turnErr}
-	if domain, err := res.Get(stun.AttrAlternateDomain); err == nil {
-		redirect.Domain = string(domain)
-	}
-
-	return redirect
-}
-
-// alternateServer returns the first valid ALTERNATE-SERVER in res that shares server's
-// address family (RFC 8489 Section 10), typed for the client's transport.
-func (c *Client) alternateServer(res *stun.Message, server net.Addr) net.Addr {
-	serverIP := addrIP(server)
-	for _, attr := range res.Attributes {
-		if attr.Type != stun.AttrAlternateServer {
-			continue
-		}
-		alt, ok := parseAlternateServer(attr)
-		if !ok || (serverIP != nil && (alt.IP.To4() == nil) != (serverIP.To4() == nil)) {
-			continue
-		}
-		if _, isTCP := c.conn.LocalAddr().(*net.TCPAddr); isTCP {
-			return &net.TCPAddr{IP: alt.IP, Port: alt.Port}
-		}
-
-		return &net.UDPAddr{IP: alt.IP, Port: alt.Port}
-	}
-
-	return nil
-}
-
-// parseAlternateServer decodes attr, rejecting truncated, padded and unspecified addresses.
-func parseAlternateServer(attr stun.RawAttribute) (stun.AlternateServer, bool) {
-	var alt stun.AlternateServer
-	err := alt.GetFrom(&stun.Message{Attributes: stun.Attributes{attr}})
-	// The value is a 2-byte family and a 2-byte port followed by the address.
-	ok := err == nil && len(attr.Value) == 4+len(alt.IP) && !alt.IP.IsUnspecified() && alt.Port != 0
-
-	return alt, ok
-}
-
-// addrIP returns the IP of a UDP or TCP address, or nil.
-func addrIP(addr net.Addr) net.IP {
-	switch addr := addr.(type) {
-	case *net.UDPAddr:
-		return addr.IP
-	case *net.TCPAddr:
-		return addr.IP
-	default:
-		return nil
-	}
-}
-
-// allocate sends an Allocate request, following 300 (Try Alternate) redirects over packet
-// transports. On success the client keeps the server and credentials that granted it.
-func (c *Client) allocate(ctx context.Context, protocol proto.Protocol) (
-	relayed proto.RelayedAddress,
-	lifetime proto.Lifetime,
-	nonce stun.Nonce,
-	reservationToken proto.ReservationToken,
-	err error,
-) {
-	target := c.allocationTarget()
-	tried := map[string]struct{}{}
-	for {
-		relayed, lifetime, nonce, reservationToken, err = c.sendAllocateRequest(ctx, protocol, target)
-		if err == nil {
-			c.setAllocationTarget(target)
-
-			return relayed, lifetime, nonce, reservationToken, nil
-		}
-		if target, err = c.followAlternate(ctx, err, target, tried); err != nil {
-			return relayed, lifetime, nonce, reservationToken, err
-		}
-	}
-}
-
-// followAlternate returns where to retry the Allocate request that failed with err,
-// or the error Allocate returns when err is not a redirect it follows. tried holds
-// the servers this Allocate has sent the request to.
-func (c *Client) followAlternate(
-	ctx context.Context, err error, target allocationTarget, tried map[string]struct{},
-) (allocationTarget, error) {
-	var redirect *TryAlternateError
-	if !errors.As(err, &redirect) || redirect.Alternate == nil || target.server == nil || c.connectedServer() != nil {
-		return target, err
-	}
-
-	tried[target.server.String()] = struct{}{}
-	if _, ok := tried[redirect.Alternate.String()]; ok {
-		return target, fmt.Errorf("%w: %w", errAlternateServerLoop, err)
-	}
-	if len(tried) > maxAlternateRedirects {
-		return target, fmt.Errorf("%w: %w", errTooManyAlternateRedirects, err)
-	}
-
-	next := allocationTarget{server: redirect.Alternate, username: target.username, password: target.password}
-	if c.tryAlternateHandler != nil {
-		username, password, handlerErr := c.tryAlternateHandler(ctx, redirect)
-		if handlerErr != nil {
-			return target, handlerErr
-		}
-		next.username, next.password = stun.NewUsername(username), password
-	}
-	c.log.Debugf("Following 300 (Try Alternate) from %s to %s", target.server, redirect.Alternate)
-
-	return next, nil
+	return relayed, mappedAddr, lifetime, nonce, reservationToken, nil
 }
 
 // AllocateWithContext sends a TURN allocation request to the given transport address.
 // The context controls the lifetime of the allocation request and its response.
+// The returned PacketConn has a MappedAddr method that returns the client's address as the
+// server saw it, or nil if the server didn't send one.
 func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error) {
 	if err := c.allocTryLock.Lock(); err != nil {
 		return nil, fmt.Errorf("%w: %s", errOneAllocateOnly, err.Error())
@@ -669,7 +519,7 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 		return nil, fmt.Errorf("%w: %s", errAlreadyAllocated, relayedConn.LocalAddr().String())
 	}
 
-	relayed, lifetime, nonce, reservationToken, err := c.allocate(ctx, proto.ProtoUDP)
+	relayed, mappedAddr, lifetime, nonce, reservationToken, err := c.sendAllocateRequest(proto.ProtoUDP, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -683,9 +533,10 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 	relayedConn = client.NewUDPConn(&client.AllocationConfig{
 		Client:                    c,
 		RelayedAddr:               relayedAddr,
-		ServerAddr:                c.TURNServerAddr(),
+		MappedAddr:                mappedAddr,
+		ServerAddr:                c.turnServerAddr,
 		Realm:                     c.realm,
-		Username:                  c.Username(),
+		Username:                  c.username,
 		Integrity:                 c.integrity,
 		Nonce:                     nonce,
 		Lifetime:                  lifetime.Duration,
@@ -694,6 +545,7 @@ func (c *Client) AllocateWithContext(ctx context.Context) (net.PacketConn, error
 		PermissionRefreshInterval: c.permissionRefreshInterval,
 		BindingRefreshInterval:    c.bindingRefreshInterval,
 		BindingCheckInterval:      c.bindingCheckInterval,
+		ChannelNumberRange:        c.channelNumberRange,
 	})
 	c.setRelayedUDPConn(relayedConn)
 	c.setReservationToken(reservationToken)
@@ -719,7 +571,7 @@ func (c *Client) AllocateTCPWithContext(ctx context.Context) (*client.TCPAllocat
 		return nil, fmt.Errorf("%w: %s", errAlreadyAllocated, allocation.Addr())
 	}
 
-	relayed, lifetime, nonce, reservationToken, err := c.allocate(ctx, proto.ProtoTCP)
+	relayed, mappedAddr, lifetime, nonce, reservationToken, err := c.sendAllocateRequest(proto.ProtoTCP, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -732,9 +584,10 @@ func (c *Client) AllocateTCPWithContext(ctx context.Context) (*client.TCPAllocat
 	allocation = client.NewTCPAllocation(&client.AllocationConfig{
 		Client:      c,
 		RelayedAddr: relayedAddr,
-		ServerAddr:  c.TURNServerAddr(),
+		MappedAddr:  mappedAddr,
+		ServerAddr:  c.turnServerAddr,
 		Realm:       c.realm,
-		Username:    c.Username(),
+		Username:    c.username,
 		Integrity:   c.integrity,
 		Nonce:       nonce,
 		Lifetime:    lifetime.Duration,
@@ -783,24 +636,7 @@ func (c *Client) PerformTransactionWithContext(msg *stun.Message, to net.Addr, i
 	if err := ctx.Err(); err != nil {
 		return client.TransactionResult{}, err
 	}
-	wait, err := c.startTransaction(msg, to, ignoreResult)
-	if err != nil || ignoreResult {
-		return client.TransactionResult{}, err
-	}
 
-	return wait(ctx)
-}
-
-// StartTransaction sends msg and returns a function that waits for its result.
-func (c *Client) StartTransaction(msg *stun.Message, to net.Addr) (
-	func(context.Context) (client.TransactionResult, error), error,
-) {
-	return c.startTransaction(msg, to, false)
-}
-
-func (c *Client) startTransaction(msg *stun.Message, to net.Addr, ignoreResult bool) (
-	func(context.Context) (client.TransactionResult, error), error,
-) {
 	trKey := b64.StdEncoding.EncodeToString(msg.TransactionID[:])
 
 	raw := make([]byte, len(msg.Raw))
@@ -826,21 +662,24 @@ func (c *Client) startTransaction(msg *stun.Message, to net.Addr, ignoreResult b
 	if err != nil {
 		c.removeTransaction(trKey)
 
-		return nil, err
+		return client.TransactionResult{}, err
 	}
 
 	tr.StartRtxTimer(c.onRtxTimeout)
 
-	return func(ctx context.Context) (client.TransactionResult, error) {
-		defer c.removeTransaction(trKey)
+	// If ignoreResult is true, get the transaction going and return immediately
+	if ignoreResult {
+		return client.TransactionResult{}, nil
+	}
 
-		res := tr.WaitForResult(ctx)
-		if res.Err != nil {
-			return res, res.Err
-		}
+	defer c.removeTransaction(trKey)
 
-		return res, nil
-	}, nil
+	res := tr.WaitForResult(ctx)
+	if res.Err != nil {
+		return res, res.Err
+	}
+
+	return res, nil
 }
 
 func (c *Client) removeTransaction(trKey string) (*client.Transaction, bool) {
@@ -894,13 +733,9 @@ func (c *Client) HandleInbound(data []byte, from net.Addr) (bool, error) {
 	switch {
 	case stun.IsMessage(data):
 		return true, c.handleSTUNMessage(data, from)
-	case proto.IsChannelData(data):
-		if !c.isTURNServer(from) {
-			return true, nil
-		}
-
+	case proto.IsChannelData(data) && c.isTURNServer(from):
 		return true, c.handleChannelData(data)
-	case c.stunServerAddr != nil && from.String() == c.stunServerAddr.String():
+	case from != nil && c.stunServerAddr != nil && from.String() == c.stunServerAddr.String():
 		// Received from STUN server but it is not a STUN message
 		return true, errNonSTUNMessage
 	default:
@@ -912,22 +747,12 @@ func (c *Client) HandleInbound(data []byte, from net.Addr) (bool, error) {
 }
 
 func (c *Client) isTURNServer(from net.Addr) bool {
-	server := c.connectedServer()
-	if server == nil {
-		server = c.TURNServerAddr()
+	server := c.turnServerAddr
+	if conn, ok := c.conn.(interface{ RemoteAddr() net.Addr }); ok && conn.RemoteAddr() != nil {
+		server = conn.RemoteAddr()
 	}
 
 	return from != nil && server != nil && from.String() == server.String()
-}
-
-// connectedServer returns the peer of a connection-oriented transport, such as
-// TCP, TLS or DTLS, and nil for a packet transport.
-func (c *Client) connectedServer() net.Addr {
-	if conn, ok := c.conn.(interface{ RemoteAddr() net.Addr }); ok {
-		return conn.RemoteAddr()
-	}
-
-	return nil
 }
 
 func (c *Client) handleSTUNMessage(data []byte, from net.Addr) error { //nolint:cyclop
@@ -1044,7 +869,7 @@ func (c *Client) handleChannelData(data []byte) error {
 		Raw: make([]byte, len(data)),
 	}
 	copy(chData.Raw, data)
-	if err := chData.Decode(); err != nil {
+	if err := chData.Decode(c.channelNumberRange); err != nil {
 		return err
 	}
 
@@ -1144,18 +969,4 @@ func (c *Client) getReservationToken() []byte {
 	defer c.mutex.RUnlock()
 
 	return c.reservationToken
-}
-
-func (c *Client) allocationTarget() allocationTarget {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-
-	return allocationTarget{server: c.turnServerAddr, username: c.username, password: c.password}
-}
-
-func (c *Client) setAllocationTarget(target allocationTarget) {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
-	c.turnServerAddr, c.username, c.password = target.server, target.username, target.password
 }

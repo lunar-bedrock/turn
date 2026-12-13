@@ -16,18 +16,17 @@ import (
 	"fmt"
 	"math/big"
 	"net"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pion/logging"
-	"github.com/pion/stun/v4"
+	"github.com/pion/stun/v5"
 	"github.com/pion/transport/v5/reuseport"
 	"github.com/pion/transport/v5/test"
 	"github.com/pion/transport/v5/vnet"
-	"github.com/pion/turn/v5/internal/allocation"
-	"github.com/pion/turn/v5/internal/proto"
+	"github.com/pion/turn/v6/internal/allocation"
+	"github.com/pion/turn/v6/internal/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -436,11 +435,12 @@ func TestServer(t *testing.T) { //nolint:maintidx
 		err = client.CreatePermission(whiteAddr, blackAddr)
 		assert.ErrorContains(t, err, "error", "deny permission for mixed whitelisted and blacklisted peers")
 
-		// Implicit CreatePermission: WriteTo requests the permission and binds a channel once it is granted
+		// Implicit CreatePermission for ChannelBindRequests: WriteTo always tries to bind a channel
 		_, err = relayConn.WriteTo([]byte("Hello"), whiteAddr)
 		assert.NoError(t, err, "write to whitelisted peer address succeeds - 1")
 
-		writeRejected(t, relayConn, blackAddr, "write to blacklisted peer address fails - 1")
+		_, err = relayConn.WriteTo([]byte("Hello"), blackAddr)
+		assert.ErrorContains(t, err, "error", "write to blacklisted peer address fails - 1")
 
 		_, err = relayConn.WriteTo([]byte("Hello"), whiteAddr)
 		assert.NoError(t, err, "write to whitelisted peer address succeeds - 2")
@@ -487,10 +487,12 @@ func TestServer(t *testing.T) { //nolint:maintidx
 		err = client2.CreatePermission(blackAddr)
 		assert.ErrorContains(t, err, "error", "deny permission from filtered source to blacklisted peer")
 
-		// Implicit CreatePermission: WriteTo requests the permission and binds a channel once it is granted
-		writeRejected(t, relayConn2, whiteAddr, "write from filtered source to whitelisted peer fails - 1")
+		// Implicit CreatePermission for ChannelBindRequests: WriteTo always tries to bind a channel
+		_, err = relayConn2.WriteTo([]byte("Hello"), whiteAddr)
+		assert.ErrorContains(t, err, "error", "write from filtered source to whitelisted peer fails - 1")
 
-		writeRejected(t, relayConn2, blackAddr, "write from filtered source to blacklisted peer fails - 1")
+		_, err = relayConn2.WriteTo([]byte("Hello"), blackAddr)
+		assert.ErrorContains(t, err, "error", "write from filtered source to blacklisted peer fails - 1")
 
 		_, err = relayConn2.WriteTo([]byte("Hello"), whiteAddr)
 		assert.ErrorContains(t, err, "error", "write from filtered source to whitelisted peer fails - 2")
@@ -710,6 +712,56 @@ func TestServer(t *testing.T) { //nolint:maintidx
 		relayConn, err := client.Allocate()
 		assert.NoError(t, err)
 		defer relayConn.Close() //nolint:errcheck
+	})
+
+	t.Run("ChannelNumberRange rejects channel numbers outside the configured range", func(t *testing.T) {
+		udpListener, err := net.ListenPacket("udp4", testAddr) // nolint: noctx
+		assert.NoError(t, err)
+
+		errMessage := atomic.Value{}
+		errMessage.Store("")
+
+		server, err := NewServer(ServerConfig{
+			AuthHandler: func(ra *RequestAttributes) (userID string, key []byte, ok bool) {
+				return ra.Username, GenerateAuthKey(ra.Username, ra.Realm, "pass"), true
+			},
+			// RFC 8656 narrows the channel number range to 0x4000-0x4FFF.
+			ChannelNumberRange: ChannelNumberRange{
+				Min: 0x4000,
+				Max: 0x4FFF,
+			},
+			EventHandler: allocation.EventHandler{ // used to observe the rejected ChannelData
+				OnAllocationError: func(_, _ net.Addr, _, message string) {
+					errMessage.Store(message)
+				},
+			},
+			PacketConnConfigs: []PacketConnConfig{
+				{
+					PacketConn: udpListener,
+					RelayAddressGenerator: &RelayAddressGeneratorStatic{
+						RelayAddress: net.ParseIP("127.0.0.1"),
+						Address:      "127.0.0.1",
+					},
+				},
+			},
+			Realm:         "pion.ly",
+			LoggerFactory: loggerFactory,
+		})
+		assert.NoError(t, err)
+		defer server.Close() //nolint:errcheck
+
+		conn, err := net.ListenPacket("udp4", "127.0.0.1:0") // nolint: noctx
+		assert.NoError(t, err)
+		defer conn.Close() //nolint:errcheck
+
+		// 0x7FFF is outside the configured RFC 8656 range.
+		frame := []byte{0x7f, 0xff, 0, 4, 'D', 'A', 'T', 'A'}
+
+		_, err = conn.WriteTo(frame, udpListener.LocalAddr())
+		assert.NoError(t, err)
+
+		assert.Eventually(t, func() bool { return errMessage.Load() != "" }, timeout, interval)
+		assert.Contains(t, errMessage.Load(), proto.ErrInvalidChannelNumber.Error())
 	})
 }
 
@@ -1205,19 +1257,12 @@ func TestServerVNet(t *testing.T) { //nolint:maintidx
 		assert.Equal(t, 0, event.requestedPort)
 		assert.Equal(t, "1.2.3.5", event.peer)
 
-		// The client binds a channel once it has the CreatePermission reply, which can arrive after
-		// the server's event, so write until the bind starts.
 		log.Debug("Forcing the creation of a channel")
-		assert.Eventually(t, func() bool {
-			_, err = relayConn.WriteTo([]byte("test"), peerAddr)
-			assert.NoError(t, err, "should succeed")
-			select {
-			case event = <-events:
-				return true
-			case <-time.After(20 * time.Millisecond):
-				return false
-			}
-		}, timeout, time.Millisecond, "should receive an event")
+		_, err = relayConn.WriteTo([]byte("test"), peerAddr)
+		assert.NoError(t, err, "should succeed")
+
+		event, ok = expectEvent(events)
+		assert.True(t, ok, "should receive an event")
 		checkAuthEvent(t, event, "ChannelBind", true)
 
 		event, ok = expectEvent(events)
@@ -2191,13 +2236,42 @@ func BenchmarkServer(b *testing.B) {
 	}
 }
 
-// writeRejected asserts that writes to addr fail once the server has rejected the permission. The
-// first write is sent while the permission request is in flight, so only a later one returns it.
-func writeRejected(t *testing.T, conn net.PacketConn, addr net.Addr, msg string) {
-	t.Helper()
-	assert.Eventually(t, func() bool {
-		_, err := conn.WriteTo([]byte("Hello"), addr)
+func TestChannelNumberRangeValidation(t *testing.T) {
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0") // nolint: noctx
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, conn.Close()) }()
 
-		return err != nil && strings.Contains(err.Error(), "error")
-	}, time.Second, 10*time.Millisecond, msg)
+	tests := []struct {
+		name  string
+		rng   ChannelNumberRange
+		valid bool
+	}{
+		{"full RFC 5766 range", ChannelNumberRange{Min: 0x4000, Max: 0x7FFF}, true},
+		{"narrower range", ChannelNumberRange{Min: 0x4000, Max: 0x4FFF}, true},
+		{"single channel", ChannelNumberRange{Min: 0x4100, Max: 0x4100}, true},
+		{"range above RFC 5766 range", ChannelNumberRange{Min: 0x8000, Max: 0xFFFF}, true},
+		{"range below RFC 5766 range", ChannelNumberRange{Min: 0x0100, Max: 0x3FFF}, false},
+		{"min greater than max", ChannelNumberRange{Min: 0x4001, Max: 0x4000}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rng := tt.rng
+
+			// Without listeners NewServer still fails, but the range is checked first.
+			_, serverErr := NewServer(ServerConfig{ChannelNumberRange: rng})
+			if tt.valid {
+				assert.ErrorIs(t, serverErr, errNoAvailableConns)
+			} else {
+				assert.ErrorIs(t, serverErr, errInvalidChannelNumberRange)
+			}
+
+			_, clientErr := NewClient(&ClientConfig{Conn: conn, ChannelNumberRange: rng})
+			if tt.valid {
+				assert.NoError(t, clientErr)
+			} else {
+				assert.ErrorIs(t, clientErr, errInvalidChannelNumberRange)
+			}
+		})
+	}
 }
